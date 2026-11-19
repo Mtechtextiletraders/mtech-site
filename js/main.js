@@ -213,3 +213,32 @@
     wide.addEventListener('change', () => { if (!wide.matches) pxEls.forEach((el) => el.style.removeProperty('--py')); });
   }
 })();
+
+/* WhatsApp channel button: footer on every page + every CTA band (added Nov 2026). */
+(() => {
+  const URL = 'https://whatsapp.com/channel/0029VbDfiJI4SpkOk6uLxr1J';
+  const ICO = '<svg viewBox="0 0 24 24" aria-hidden="true" width="20" height="20"><path fill="currentColor" d="M12 2a9.9 9.9 0 0 0-8.5 15l-1.4 5 5.2-1.4A10 10 0 1 0 12 2Zm0 18.2c-1.5 0-3-.4-4.3-1.2l-.3-.2-3.1.8.8-3-.2-.3A8.2 8.2 0 1 1 12 20.2Z"/></svg>';
+  const mk = (cls, label, style) => {
+    const a = document.createElement('a');
+    a.className = cls; a.href = URL; a.target = '_blank'; a.rel = 'noopener';
+    a.setAttribute('aria-label', 'Join M Tech WhatsApp channel');
+    a.innerHTML = ICO + '<span>' + label + '</span>';
+    if (style) a.style.cssText = style;
+    return a;
+  };
+  document.querySelectorAll('.cta-btns').forEach((b) => {
+    if (!b.querySelector('.wa-ch')) b.appendChild(mk('btn btn-line btn-lg wa-ch', 'Join our WhatsApp channel'));
+  });
+  const brand = document.querySelector('.ftr-brand');
+  if (brand && !brand.querySelector('.wa-ch')) {
+    const p = document.createElement('p');
+    p.style.cssText = 'margin-top:22px';
+    p.appendChild(mk('btn wa-ch', 'Join WhatsApp channel',
+      'background:#25D366;color:#0b2a17;border-color:#25D366;min-height:44px;font-size:14.5px;width:100%;max-width:300px;white-space:normal;text-align:center'));
+    const s = document.createElement('small');
+    s.textContent = 'Daily cotton, yarn and machinery updates.';
+    s.style.cssText = 'display:block;margin-top:10px;font-size:13px;opacity:.75';
+    p.appendChild(s);
+    brand.appendChild(p);
+  }
+})();
