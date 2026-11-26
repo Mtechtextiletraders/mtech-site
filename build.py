@@ -790,7 +790,7 @@ contact = pagehead("Contact", "Talk to us <em>directly.</em>",
     </div>
     <form class="c-form" id="inq" novalidate>
       <h2 class="h3">Send an inquiry</h2>
-      <p class="f-sub">Fill this in and press send. WhatsApp opens with your message ready to go to {OFFICIAL}.</p>
+      <p class="f-sub">Fill this in and press send. WhatsApp opens with your message ready to go to {OFFICIAL}. We also keep a copy so we can reply.</p>
       <div class="f-row">
         <label>Your name<input name="name" required autocomplete="name"></label>
         <label>Phone<input name="phone" type="tel" required autocomplete="tel" inputmode="tel"></label>
@@ -1176,7 +1176,7 @@ def build():
     lastmod = os.environ.get("LASTMOD") or datetime.date.today().isoformat()
     urls = "".join(f"<url><loc>{SITE}/{clean(p)}</loc><lastmod>{lastmod}</lastmod></url>" for p in PAGES)
     open(os.path.join(ROOT, "sitemap.xml"), "w").write(f'<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">{urls}</urlset>\n')
-    open(os.path.join(ROOT, "robots.txt"), "w").write(f"User-agent: *\nAllow: /\nDisallow: /mtech-panel/\nDisallow: /api/\nSitemap: {SITE}/sitemap.xml\n")
+    open(os.path.join(ROOT, "robots.txt"), "w").write(f"User-agent: *\nAllow: /\nDisallow: /admin/\nDisallow: /mtech-panel/\nDisallow: /api/\nSitemap: {SITE}/sitemap.xml\n")
     print("built", len(PAGES), "pages")
 
 if __name__ == "__main__":

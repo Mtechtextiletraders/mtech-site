@@ -3,7 +3,8 @@
 //   DB             D1 database
 //   PHOTOS         R2 bucket  (or PHOTOS_KV, a Workers KV namespace, if R2 is not enabled)
 //   ADMIN_PASSWORD secret (encrypted variable)
-//   ADMIN_USER     optional plain variable, defaults to "admin"
+//   ADMIN_USER     optional plain variable, defaults to "admin" (once changed in the admin Settings tab, the DB value is used)
+//   MAILER         service binding that emails the M Tech address (password reset codes)
 //   AI             Workers AI binding (website chat assistant, /api/chat)
 
 const SCHEMA = [
@@ -18,6 +19,11 @@ const SCHEMA = [
   `CREATE INDEX IF NOT EXISTS entries_folder ON entries(folder_id, sort, created)`,
   `CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY, v TEXT NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS resets (token TEXT PRIMARY KEY, exp INTEGER NOT NULL)`,
+  // admin login (Nov 2026): one row per logged-in device, failed tries per IP, website inquiries
+  `CREATE TABLE IF NOT EXISTS sessions (token TEXT PRIMARY KEY, exp INTEGER NOT NULL, remember INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL, ua TEXT NOT NULL DEFAULT '')`,
+  `CREATE TABLE IF NOT EXISTS login_fails (ip TEXT PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0, last INTEGER NOT NULL DEFAULT 0, until INTEGER NOT NULL DEFAULT 0)`,
+  `CREATE TABLE IF NOT EXISTS leads (id TEXT PRIMARY KEY, created INTEGER NOT NULL, name TEXT NOT NULL DEFAULT '', phone TEXT NOT NULL DEFAULT '', company TEXT NOT NULL DEFAULT '', city TEXT NOT NULL DEFAULT '', topic TEXT NOT NULL DEFAULT '', msg TEXT NOT NULL DEFAULT '', page TEXT NOT NULL DEFAULT '', ip TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'new', note TEXT NOT NULL DEFAULT '')`,
+  `CREATE INDEX IF NOT EXISTS leads_created ON leads(created)`,
 ];
 
 // columns added later (Buy & Sell): folder kind + password + watermark flag, entry password + status picture
@@ -60,9 +66,19 @@ function json(data, status = 200, extra = {}) {
 const err = (msg, status = 400) => json({ error: msg }, status);
 
 // ---------------------------------------------------------------- auth
-// The admin password starts as the ADMIN_PASSWORD secret. After a reset by email it is kept
-// (salted and hashed) in the settings table, and that one is used from then on.
+// Admin login. The password is kept only as a salted PBKDF2 hash in the settings table
+// (the ADMIN_PASSWORD secret is used only until the first password is set from the panel).
+// A login creates a session: a random token in an HttpOnly cookie, stored hashed in the sessions table.
+//   remember me ticked   -> cookie and session last 30 days
+//   remember me unticked -> browser-session cookie (gone when the browser closes), session ends within 24 h
+// 5 wrong tries from one IP lock that IP for 15 minutes. Forgot password emails a 6-digit code, valid 15 minutes.
 const ADMIN_EMAIL = 'mtechtextiletradersofficial@gmail.com';
+const SESSION_COOKIE = 'mt_s';
+const REMEMBER_DAYS = 30;
+const SHORT_HOURS = 24;
+const MAX_TRIES = 5;
+const LOCK_MIN = 15;
+const CODE_MIN = 15;
 async function getSetting(env, k) { const r = await env.DB.prepare('SELECT v FROM settings WHERE k = ?').bind(k).first(); return r ? r.v : null; }
 async function setSetting(env, k, v) { await env.DB.prepare('INSERT INTO settings (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v').bind(k, v).run(); }
 async function pbkdf2(password, salt) {
@@ -74,6 +90,7 @@ async function storedHash(env) {
   await ensureSchema(env);
   return getSetting(env, 'admin_pw');
 }
+async function adminUser(env) { return (await getSetting(env, 'admin_user')) || env.ADMIN_USER || 'admin'; }
 async function checkPassword(env, password) {
   const h = await storedHash(env);
   if (h) {
@@ -82,29 +99,49 @@ async function checkPassword(env, password) {
   }
   return !!env.ADMIN_PASSWORD && timingSafeEqual(await sha(String(password)), await sha(env.ADMIN_PASSWORD));
 }
-async function hmacKey(env) {
-  // a new password (reset) also signs everyone out
-  const secret = `${env.ADMIN_PASSWORD}|${(env.ADMIN_USER || 'admin').toLowerCase()}|${(await storedHash(env)) || ''}|mtech-stock`;
-  return crypto.subtle.importKey('raw', enc.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
+async function setPassword(env, pw) {
+  const prev = await storedHash(env);
+  if (prev) await setSetting(env, 'admin_pw_prev', prev); // keep the last hash (pause, don't delete)
+  const salt = rid(16);
+  await setSetting(env, 'admin_pw', `${salt}$${await pbkdf2(String(pw), salt)}`);
 }
-async function makeToken(env, days) {
-  const payload = b64u(enc.encode(JSON.stringify({ exp: Date.now() + days * 864e5 })));
-  const sig = b64u(await crypto.subtle.sign('HMAC', await hmacKey(env), enc.encode(payload)));
-  return `${payload}.${sig}`;
+const pwProblem = (pw) => (String(pw).length < 8 ? 'Use at least 8 characters for the password.' : String(pw).length > 200 ? 'That password is too long.' : '');
+const clientIp = (req) => req.headers.get('cf-connecting-ip') || req.headers.get('x-forwarded-for') || 'local';
+const sessionCookie = (v, maxAge) => `${SESSION_COOKIE}=${v}; Path=/; HttpOnly; Secure; SameSite=Strict${maxAge == null ? '' : `; Max-Age=${maxAge}`}`;
+async function newSession(env, req, remember) {
+  const token = rid(40), now = Date.now();
+  const exp = remember ? now + REMEMBER_DAYS * 864e5 : now + SHORT_HOURS * 36e5;
+  await env.DB.prepare('DELETE FROM sessions WHERE exp < ?').bind(now).run();
+  await env.DB.prepare('INSERT INTO sessions (token, exp, remember, created, ua) VALUES (?,?,?,?,?)')
+    .bind(await sha(token), exp, remember ? 1 : 0, now, String(req.headers.get('user-agent') || '').slice(0, 200)).run();
+  // unticked: no Max-Age, so the browser drops the cookie when it closes
+  return sessionCookie(token, remember ? REMEMBER_DAYS * 86400 : null);
 }
-async function isAdmin(req, env) {
-  if (!env.ADMIN_PASSWORD) return false;
-  const m = (req.headers.get('cookie') || '').match(/(?:^|;\s*)mt_admin=([^;]+)/);
-  if (!m) return false;
-  const [payload, sig] = m[1].split('.');
-  if (!payload || !sig) return false;
-  const expect = b64u(await crypto.subtle.sign('HMAC', await hmacKey(env), enc.encode(payload)));
-  if (!timingSafeEqual(expect, sig)) return false;
-  try {
-    const p = JSON.parse(atob(payload.replace(/-/g, '+').replace(/_/g, '/')));
-    return p.exp > Date.now();
-  } catch { return false; }
+async function sessionOf(req, env) {
+  if (!env.DB) return null;
+  const t = readCookie(req, SESSION_COOKIE);
+  if (!t || !/^[a-z0-9]{40}$/.test(t)) return null;
+  await ensureSchema(env);
+  const h = await sha(t);
+  const r = await env.DB.prepare('SELECT token, exp FROM sessions WHERE token = ?').bind(h).first();
+  return r && r.exp > Date.now() ? h : null;
 }
+async function isAdmin(req, env) { return !!(await sessionOf(req, env)); }
+async function lockInfo(env, ip) {
+  const r = await env.DB.prepare('SELECT n, last, until FROM login_fails WHERE ip = ?').bind(ip).first();
+  return r || { n: 0, last: 0, until: 0 };
+}
+async function addFail(env, ip) {
+  const now = Date.now(), cur = await lockInfo(env, ip);
+  const n = (now - cur.last > LOCK_MIN * 6e4 ? 0 : cur.n) + 1; // old tries are forgotten after 15 minutes
+  const until = n >= MAX_TRIES ? now + LOCK_MIN * 6e4 : 0;
+  await env.DB.prepare('INSERT INTO login_fails (ip, n, last, until) VALUES (?,?,?,?) ON CONFLICT(ip) DO UPDATE SET n = excluded.n, last = excluded.last, until = excluded.until')
+    .bind(ip, until ? 0 : n, now, until).run();
+  return { left: until ? 0 : MAX_TRIES - n, until };
+}
+async function clearFails(env, ip) { await env.DB.prepare('DELETE FROM login_fails WHERE ip = ?').bind(ip).run(); }
+const lockMsg = (until) => { const m = Math.max(1, Math.ceil((until - Date.now()) / 6e4)); return `Too many wrong tries. Login is locked for ${m} more minute${m === 1 ? '' : 's'}.`; };
+async function codeHash(env, code) { return sha(`${code}|${(await storedHash(env)) || env.ADMIN_PASSWORD || ''}|mtech-code`); }
 async function sendMail(env, subject, text) {
   if (!env.MAILER) throw new Error('mailer-not-connected');
   const r = await env.MAILER.fetch('https://mailer/send', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ subject, text }) });
@@ -117,7 +154,16 @@ function timingSafeEqual(a, b) {
   return r === 0;
 }
 async function sha(s) { return b64u(await crypto.subtle.digest('SHA-256', enc.encode(s))); }
-const cookie = (v, maxAge) => `mt_admin=${v}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=${maxAge}`;
+
+// website settings the admin can change (public, read by js/main.js and js/stock.js)
+const SITE_DEFAULTS = { wa_office: '923324681423', wa_ceo: '923004681423', wa_channel: 'https://whatsapp.com/channel/0029VbDfiJI4SpkOk6uLxr1J' };
+async function siteSettings(env) {
+  const out = { ...SITE_DEFAULTS };
+  const v = await getSetting(env, 'site');
+  if (v) { try { Object.assign(out, JSON.parse(v)); } catch {} }
+  return out;
+}
+const cleanWa = (v) => { let d = String(v || '').replace(/\D/g, ''); if (d.startsWith('0')) d = '92' + d.slice(1); return /^92\d{10}$/.test(d) ? d : ''; };
 
 // ---------------------------------------------------------------- per-item passwords
 // A visitor who enters the right password gets a cookie for that one folder (f) or item (e) for 30 days.
@@ -244,49 +290,80 @@ async function api(req, env, path) {
   const body = async () => { try { return await req.json(); } catch { return {}; } };
 
   // auth endpoints
+  const ip = clientIp(req);
   if (seg[0] === 'login' && method === 'POST') {
-    if (!env.ADMIN_PASSWORD) return err('Admin password is not set on the server yet.', 503);
-    const { username = '', password = '', remember = true } = await body();
-    const okUser = String(username).trim().toLowerCase() === (env.ADMIN_USER || 'admin').toLowerCase();
+    if (!(await storedHash(env)) && !env.ADMIN_PASSWORD) return err('Admin password is not set on the server yet.', 503);
+    const lk = await lockInfo(env, ip);
+    if (lk.until > Date.now()) return json({ error: lockMsg(lk.until), locked: true, until: lk.until }, 429);
+    const { username = '', password = '', remember = false } = await body();
+    const okUser = String(username).trim().toLowerCase() === (await adminUser(env)).toLowerCase();
     const okPass = await checkPassword(env, password);
     if (!okUser || !okPass) {
-      await new Promise((r) => setTimeout(r, 900));
-      return err('Wrong username or password.', 401);
+      await new Promise((r) => setTimeout(r, 700));
+      const f = await addFail(env, ip);
+      if (f.until) return json({ error: lockMsg(f.until), locked: true, until: f.until }, 429);
+      return json({ error: `Wrong username or password. ${f.left} ${f.left === 1 ? 'try' : 'tries'} left before a 15-minute lock.`, left: f.left }, 401);
     }
-    const days = remember ? 90 : 1;
-    return json({ ok: true }, 200, { 'set-cookie': cookie(await makeToken(env, days), days * 86400) });
+    await clearFails(env, ip);
+    return json({ ok: true }, 200, { 'set-cookie': await newSession(env, req, !!remember) });
   }
-  // forgot password: a one-time link goes to the M Tech email only
+  // forgot password: a 6-digit code goes to the M Tech email only
   if (seg[0] === 'forgot' && method === 'POST') {
     const last = Number(await getSetting(env, 'reset_sent') || 0);
-    if (Date.now() - last < 60 * 1000) return err('A link was sent a moment ago. Please check the email, or try again in a minute.', 429);
-    const token = rid(32);
-    await env.DB.prepare('DELETE FROM resets WHERE exp < ?').bind(Date.now()).run();
-    await env.DB.prepare('INSERT INTO resets (token, exp) VALUES (?, ?)').bind(await sha(token), Date.now() + 30 * 60 * 1000).run();
-    const link = `${new URL(req.url).origin}/mtech-panel/#reset=${token}`;
+    if (Date.now() - last < 60 * 1000) return err('A code was sent a moment ago. Please check the email, or try again in a minute.', 429);
+    const n = crypto.getRandomValues(new Uint32Array(1))[0] % 1000000;
+    const code = String(n).padStart(6, '0');
+    const exp = Date.now() + CODE_MIN * 6e4;
     try {
-      await sendMail(env, 'M Tech Stock Panel: reset your password',
-        `Assalam o Alaikum,\n\nSomeone asked to reset the password of the M Tech stock panel (mtechtextiletraders.com/mtech-panel).\n\nOpen this link to set a new password. It works once, for 30 minutes:\n${link}\n\nUsername: ${env.ADMIN_USER || 'admin'}\n\nIf you did not ask for this, ignore this email; the password stays the same.\n\nM Tech Textile Traders website`);
+      await sendMail(env, `M Tech Admin: your reset code is ${code}`,
+        `Assalam o Alaikum,\n\nSomeone asked to reset the password of the M Tech admin panel (mtechtextiletraders.com/admin).\n\nYour code: ${code}\n\nIt works once, for ${CODE_MIN} minutes.\nUsername: ${await adminUser(env)}\n\nIf you did not ask for this, ignore this email; the password stays the same.\n\nM Tech Textile Traders website`);
     } catch (e) {
       return err('The email could not be sent right now. Please try again later.', 502);
     }
+    await setSetting(env, 'reset_code', JSON.stringify({ h: await codeHash(env, code), exp, tries: 0 }));
     await setSetting(env, 'reset_sent', String(Date.now()));
-    return json({ ok: true, to: ADMIN_EMAIL.replace(/^(.{3}).*(@.*)$/, '$1•••$2') });
+    return json({ ok: true, to: ADMIN_EMAIL.replace(/^(.{3}).*(@.*)$/, '$1•••$2'), minutes: CODE_MIN });
   }
   if (seg[0] === 'reset' && method === 'POST') {
-    const { token = '', password = '' } = await body();
-    const pw = String(password);
-    if (pw.length < 8) return err('Use at least 8 characters for the new password.');
-    const row = await env.DB.prepare('SELECT exp FROM resets WHERE token = ?').bind(await sha(String(token))).first();
-    if (!row || row.exp < Date.now()) return err('This link has expired or was already used. Ask for a new one.', 400);
-    const salt = rid(16);
-    await setSetting(env, 'admin_pw', `${salt}$${await pbkdf2(pw, salt)}`);
-    await env.DB.prepare('DELETE FROM resets').run();
-    const days = 90;
-    return json({ ok: true }, 200, { 'set-cookie': cookie(await makeToken(env, days), days * 86400) });
+    const { code = '', password = '' } = await body();
+    const bad = pwProblem(password);
+    let rc = null; try { rc = JSON.parse(await getSetting(env, 'reset_code') || 'null'); } catch {}
+    if (!rc || rc.exp < Date.now() || rc.tries >= 5) return err('This code has expired. Please ask for a new code.', 400);
+    if (!/^\d{6}$/.test(String(code).trim()) || !timingSafeEqual(await codeHash(env, String(code).trim()), rc.h)) {
+      rc.tries += 1;
+      await setSetting(env, 'reset_code', JSON.stringify(rc));
+      await new Promise((r) => setTimeout(r, 600));
+      return err(rc.tries >= 5 ? 'Too many wrong codes. Please ask for a new code.' : 'That code is not right. Please check the email and try again.', 400);
+    }
+    if (bad) return err(bad);
+    await setPassword(env, password);
+    await setSetting(env, 'reset_code', 'null');
+    await env.DB.prepare('DELETE FROM sessions').run(); // new password signs every device out
+    await clearFails(env, ip);
+    return json({ ok: true }, 200, { 'set-cookie': await newSession(env, req, false) });
   }
-  if (seg[0] === 'logout') return json({ ok: true }, 200, { 'set-cookie': cookie('', 0) });
-  if (seg[0] === 'me') return json({ admin: await isAdmin(req, env) });
+  if (seg[0] === 'logout') {
+    const h = await sessionOf(req, env);
+    if (h) await env.DB.prepare('DELETE FROM sessions WHERE token = ?').bind(h).run();
+    return json({ ok: true }, 200, { 'set-cookie': sessionCookie('', 0) });
+  }
+  if (seg[0] === 'me') { const a = await isAdmin(req, env); return json({ admin: a, user: a ? await adminUser(env) : undefined }); }
+  // public website settings (WhatsApp numbers, channel link)
+  if (seg[0] === 'site' && method === 'GET') return json(await siteSettings(env), 200, { 'cache-control': 'public, max-age=300' });
+  // website inquiry form (contact page): saved as a lead, then the visitor's WhatsApp opens as before
+  if (seg[0] === 'lead' && method === 'POST') {
+    const b = await body();
+    if (b.website) return json({ ok: true }); // spam trap
+    const t = (k, n) => String(b[k] == null ? '' : b[k]).trim().slice(0, n);
+    const lead = { name: t('name', 80), phone: t('phone', 30), company: t('company', 120), city: t('city', 60), topic: t('topic', 60), msg: t('msg', 2000), page: t('page', 120) };
+    if (!lead.name || !lead.phone) return err('Please add your name and phone number.');
+    const iph = await sha(ip + '|mtech-lead');
+    const c = await env.DB.prepare('SELECT COUNT(*) AS n FROM leads WHERE ip = ? AND created > ?').bind(iph, Date.now() - 36e5).first();
+    if (c && c.n >= 5) return json({ ok: true }); // quietly ignore floods
+    await env.DB.prepare('INSERT INTO leads (id, created, name, phone, company, city, topic, msg, page, ip) VALUES (?,?,?,?,?,?,?,?,?,?)')
+      .bind(rid(12), Date.now(), lead.name, lead.phone, lead.company, lead.city, lead.topic, lead.msg, lead.page, iph).run();
+    return json({ ok: true });
+  }
 
   const admin = await isAdmin(req, env);
   const acc = access(req, env, admin);
@@ -310,6 +387,61 @@ async function api(req, env, path) {
 
   const needAdmin = method !== 'GET';
   if (needAdmin && !admin) return err('Please log in again.', 401);
+
+  // admin: account (change username / password, needs the current password)
+  if (seg[0] === 'account') {
+    if (!admin) return err('Please log in again.', 401);
+    if (method === 'GET') return json({ username: await adminUser(env), email: ADMIN_EMAIL });
+    if (method === 'POST') {
+      const b = await body();
+      if (!(await checkPassword(env, b.current || ''))) { await new Promise((r) => setTimeout(r, 600)); return err('Your current password is not right.', 403); }
+      const done = [];
+      if (b.username != null && String(b.username).trim() !== (await adminUser(env))) {
+        const u = String(b.username).trim();
+        if (!/^[A-Za-z0-9._-]{3,40}$/.test(u)) return err('Username: 3 to 40 letters or numbers (. _ - allowed), no spaces.');
+        await setSetting(env, 'admin_user', u); done.push('username');
+      }
+      if (b.password) {
+        const bad = pwProblem(b.password); if (bad) return err(bad);
+        await setPassword(env, b.password); done.push('password');
+        const mine = await sessionOf(req, env);
+        await env.DB.prepare('DELETE FROM sessions WHERE token != ?').bind(mine || '').run(); // other devices log out
+      }
+      return json({ ok: true, changed: done, username: await adminUser(env) });
+    }
+  }
+  if (seg[0] === 'sessions' && method === 'POST' && seg[1] === 'logout-others') {
+    if (!admin) return err('Please log in again.', 401);
+    const mine = await sessionOf(req, env);
+    await env.DB.prepare('DELETE FROM sessions WHERE token != ?').bind(mine || '').run();
+    return json({ ok: true });
+  }
+  // admin: website settings
+  if (seg[0] === 'site' && method === 'PUT') {
+    if (!admin) return err('Please log in again.', 401);
+    const b = await body(), cur = await siteSettings(env), next = { ...cur };
+    for (const k of ['wa_office', 'wa_ceo']) if (b[k] != null) { const v = cleanWa(b[k]); if (!v) return err('WhatsApp numbers must be Pakistani mobile numbers, like 0300-1234567.'); next[k] = v; }
+    if (b.wa_channel != null) { const v = String(b.wa_channel).trim(); if (!/^https:\/\/(www\.)?whatsapp\.com\/channel\/[A-Za-z0-9]+$/.test(v)) return err('The channel link must look like https://whatsapp.com/channel/...'); next.wa_channel = v; }
+    await setSetting(env, 'site_prev', JSON.stringify(cur));
+    await setSetting(env, 'site', JSON.stringify(next));
+    return json(next);
+  }
+  // admin: leads from the website inquiry form
+  if (seg[0] === 'leads') {
+    if (!admin) return err('Please log in again.', 401);
+    if (method === 'GET') {
+      const { results } = await env.DB.prepare('SELECT id, created, name, phone, company, city, topic, msg, page, status, note FROM leads ORDER BY created DESC LIMIT 500').all();
+      return json(results);
+    }
+    if (method === 'PUT' && seg[1]) {
+      const b = await body();
+      const status = ['new', 'contacted', 'done', 'archived'].includes(b.status) ? b.status : null;
+      const cur = await env.DB.prepare('SELECT id, status, note FROM leads WHERE id = ?').bind(seg[1]).first();
+      if (!cur) return err('Not found.', 404);
+      await env.DB.prepare('UPDATE leads SET status = ?, note = ? WHERE id = ?').bind(status || cur.status, b.note != null ? String(b.note).slice(0, 1000) : cur.note, cur.id).run();
+      return json({ ok: true });
+    }
+  }
 
   // photo upload
   if (seg[0] === 'upload' && method === 'POST') {

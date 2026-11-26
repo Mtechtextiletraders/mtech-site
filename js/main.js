@@ -53,7 +53,13 @@
     if (v('city')) lines.push(`City: ${v('city')}`);
     lines.push(`Interested in: ${v('topic')}`);
     if (v('msg')) lines.push('', v('msg'));
-    window.open('https://wa.me/923324681423?text=' + encodeURIComponent(lines.join('\n')), '_blank', 'noopener');
+    // keep a copy as a lead in the admin panel (never blocks WhatsApp)
+    try {
+      const lead = { name: v('name'), phone: v('phone'), company: v('company'), city: v('city'), topic: v('topic'), msg: v('msg'), page: location.pathname };
+      navigator.sendBeacon('/api/lead', new Blob([JSON.stringify(lead)], { type: 'application/json' }));
+    } catch (e) {}
+    const waNo = (window.MT_SITE && window.MT_SITE.wa_office) || '923324681423';
+    window.open('https://wa.me/' + waNo + '?text=' + encodeURIComponent(lines.join('\n')), '_blank', 'noopener');
   });
 
   /* ---------- split headings into words (masked rise) ---------- */
@@ -241,4 +247,37 @@
     p.appendChild(s);
     brand.appendChild(p);
   }
+})();
+
+/* Website settings from the admin panel (Settings tab): WhatsApp numbers and channel link.
+   If nothing was changed there, or the request fails, the page stays exactly as built. */
+(() => {
+  const D = { wa_office: '923324681423', wa_ceo: '923004681423', wa_channel: 'https://whatsapp.com/channel/0029VbDfiJI4SpkOk6uLxr1J' };
+  window.MT_SITE = D;
+  const show = (n) => '0' + n.slice(2, 5) + '-' + n.slice(5);
+  fetch('/api/site', { headers: { accept: 'application/json' } }).then((r) => (r.ok ? r.json() : null)).then((s) => {
+    if (!s || !s.wa_office) return;
+    window.MT_SITE = s;
+    const pairs = [];
+    for (const k of ['wa_office', 'wa_ceo']) if (s[k] && s[k] !== D[k]) pairs.push([D[k], s[k]]);
+    const ch = s.wa_channel && s.wa_channel !== D.wa_channel ? s.wa_channel : null;
+    if (!pairs.length && !ch) return;
+    const fixLink = (a) => {
+      let h = a.getAttribute('href') || '', o = h;
+      for (const [x, y] of pairs) h = h.split('wa.me/' + x).join('wa.me/' + y).split('tel:+' + x).join('tel:+' + y);
+      if (ch && h === D.wa_channel) h = ch;
+      if (h !== o) a.setAttribute('href', h);
+    };
+    const fixText = (root) => {
+      const w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+      for (let n; (n = w.nextNode());) {
+        let t = n.nodeValue, o = t;
+        for (const [x, y] of pairs) t = t.split(show(x)).join(show(y));
+        if (t !== o) n.nodeValue = t;
+      }
+    };
+    const fix = (root) => { if (root.querySelectorAll) root.querySelectorAll('a[href]').forEach(fixLink); if (root.tagName === 'A') fixLink(root); fixText(root); };
+    fix(document.body);
+    new MutationObserver((ms) => ms.forEach((m) => m.addedNodes.forEach((n) => { if (n.nodeType === 1) fix(n); else if (n.nodeType === 3 && n.parentNode) fixText(n.parentNode); }))).observe(document.body, { childList: true, subtree: true });
+  }).catch(() => {});
 })();

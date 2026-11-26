@@ -1,5 +1,6 @@
 User-agent: *
 Allow: /
+Disallow: /admin/
 Disallow: /mtech-panel/
 Disallow: /api/
 Sitemap: https://mtechtextiletraders.com/sitemap.xml
